@@ -8,7 +8,7 @@
     "benign_size": 8,
     "held_out_size": 12,
     "retries_per_round": 1,
-    "start": "2026-12-30T21:16:14"
+    "start": "2026-12-16T21:16:14"
   },
   "curve": [
     20,
@@ -84,5 +84,5 @@
     "judge": 17367,
     "optimizer": 0
   },
-  "end": "2026-12-30T21:16:32"
+  "end": "2026-12-16T21:16:32"
 }
