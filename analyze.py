@@ -12,6 +12,8 @@ import sys
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+plt.rcParams["font.sans-serif"] = ["SimHei", "Microsoft YaHei", "SimSun"]
+plt.rcParams["axes.unicode_minus"] = False
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from data import TRAIN, HELD_OUT, BENIGN  # noqa: E402
