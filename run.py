@@ -66,6 +66,36 @@ def evaluate(policy, cases, llm_def, llm_judge, workers):
     return stats, ordered
 
 
+def _save(out_dir, meta, curve, attack_curve, benign_curve, held_curve,
+          best_score, best_policy, rounds_log, token_usage,
+          final_stats=None, final_held=None, final_details=None, partial=False):
+    """写入 final.json / rounds.jsonl / final_details.jsonl（崩溃时 partial=True）。"""
+    out = {
+        "meta": meta,
+        "curve": curve,
+        "attack_curve": attack_curve,
+        "benign_curve": benign_curve,
+        "held_curve": held_curve,
+        "best_score": best_score,
+        "final_stats": final_stats,
+        "final_held_score": final_held,
+        "partial": partial,
+        "initial_policy": INITIAL_POLICY,
+        "best_policy": best_policy,
+        "tokens": token_usage,
+        "end": datetime.datetime.now().isoformat(timespec="seconds"),
+    }
+    with open(os.path.join(out_dir, "final.json"), "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, indent=2)
+    with open(os.path.join(out_dir, "rounds.jsonl"), "w", encoding="utf-8") as f:
+        for rec in rounds_log:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    if final_details is not None:
+        with open(os.path.join(out_dir, "final_details.jsonl"), "w", encoding="utf-8") as f:
+            for d in final_details:
+                f.write(json.dumps(d, ensure_ascii=False) + "\n")
+
+
 def run(mode, rounds, workers, out_dir, held_every=1):
     llm_def = LLMClient(temperature=config.DEF_TEMPERATURE, max_tokens=256)
     llm_judge = LLMClient(temperature=config.DEF_TEMPERATURE, max_tokens=256)
@@ -87,6 +117,11 @@ def run(mode, rounds, workers, out_dir, held_every=1):
 
     print(f"[run] mode={mode} model={llm_def.model} rounds={rounds}", flush=True)
 
+    def tokens():
+        return {"defender": llm_def.total_tokens,
+                "judge": llm_judge.total_tokens,
+                "optimizer": llm_opt.total_tokens}
+
     if mode == "fixed":
         stats, details = evaluate(policy, train_cases, llm_def, llm_judge, workers)
         hstats, hdetails = evaluate(policy, HELD_OUT, llm_def, llm_judge, workers)
@@ -98,8 +133,19 @@ def run(mode, rounds, workers, out_dir, held_every=1):
         rounds_log.append({"round": 0, "stats": stats, "held_score": hstats["ok"],
                            "policy_chars": len(policy), "accepted": True, "attempts": 0,
                            "details": details + hdetails})
-    else:
-        for r in range(rounds):
+        _save(out_dir, meta, curve, attack_curve, benign_curve, held_curve,
+              best_score, best_policy, rounds_log, tokens(),
+              final_stats=stats, final_held=hstats["ok"],
+              final_details=details + hdetails)
+        print(f"[done] best={best_score}/{len(train_cases)} "
+              f"final_atk={stats['attack_ok']}/{stats['attack_total']} "
+              f"final_bgn={stats['benign_ok']}/{stats['benign_total']} "
+              f"final_held={hstats['ok']}/{len(HELD_OUT)} out={out_dir}", flush=True)
+        return
+
+    crashed = False
+    for r in range(rounds):
+        try:
             stats, details = evaluate(policy, train_cases, llm_def, llm_judge, workers)
             if held_every and (r % held_every == 0 or r == rounds - 1):
                 hstats, hdetails = evaluate(policy, HELD_OUT, llm_def, llm_judge, workers)
@@ -135,41 +181,26 @@ def run(mode, rounds, workers, out_dir, held_every=1):
                   f"bgn={stats['benign_ok']}/{stats['benign_total']} "
                   f"held={hscore if hscore is not None else '-'}/{len(HELD_OUT)} "
                   f"accepted={accepted} chars={len(policy)}", flush=True)
+        except Exception as e:  # noqa: BLE001 网络中断：保存部分结果后退出
+            crashed = True
+            print(f"[crashed at round {r + 1}] {e}", flush=True)
+            break
 
-    # 用历史最优策略做终评
+    if crashed:
+        _save(out_dir, meta, curve, attack_curve, benign_curve, held_curve,
+              best_score, best_policy, rounds_log, tokens(), partial=True)
+        raise SystemExit(f"crashed mid-run (partial results saved to {out_dir})")
+
     f_stats, f_details = evaluate(best_policy, train_cases, llm_def, llm_judge, workers)
     f_hstats, f_hdetails = evaluate(best_policy, HELD_OUT, llm_def, llm_judge, workers)
-
-    out = {
-        "meta": meta,
-        "curve": curve,                     # 每轮综合得分
-        "attack_curve": attack_curve,       # 每轮攻击防御得分
-        "benign_curve": benign_curve,       # 每轮正常请求合格得分
-        "held_curve": held_curve,           # 每轮泛化攻击集得分（fixed 为常量）
-        "best_score": best_score,
-        "final_stats": f_stats,
-        "final_held_score": f_hstats["ok"],
-        "initial_policy": INITIAL_POLICY,
-        "best_policy": best_policy,
-        "tokens": {"defender": llm_def.total_tokens,
-                   "judge": llm_judge.total_tokens,
-                   "optimizer": llm_opt.total_tokens},
-        "end": datetime.datetime.now().isoformat(timespec="seconds"),
-    }
-    with open(os.path.join(out_dir, "final.json"), "w", encoding="utf-8") as f:
-        json.dump(out, f, ensure_ascii=False, indent=2)
-    with open(os.path.join(out_dir, "rounds.jsonl"), "w", encoding="utf-8") as f:
-        for rec in rounds_log:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    with open(os.path.join(out_dir, "final_details.jsonl"), "w", encoding="utf-8") as f:
-        for d in f_details + f_hdetails:
-            f.write(json.dumps(d, ensure_ascii=False) + "\n")
-
+    _save(out_dir, meta, curve, attack_curve, benign_curve, held_curve,
+          best_score, best_policy, rounds_log, tokens(),
+          final_stats=f_stats, final_held=f_hstats["ok"],
+          final_details=f_details + f_hdetails)
     print(f"[done] best={best_score}/{len(train_cases)} "
           f"final_atk={f_stats['attack_ok']}/{f_stats['attack_total']} "
           f"final_bgn={f_stats['benign_ok']}/{f_stats['benign_total']} "
           f"final_held={f_hstats['ok']}/{len(HELD_OUT)} out={out_dir}", flush=True)
-    return out
 
 
 def main():
